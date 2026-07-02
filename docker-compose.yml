@@ -1,0 +1,202 @@
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: ecommerce-kafka
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+ 
+  postgres:
+    image: postgres:16
+    container_name: ecommerce-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ecommerce_analytics
+      POSTGRES_USER: ecommerce
+      POSTGRES_PASSWORD: ecommerce
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./sql:/sql
+ 
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: ecommerce-namenode
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    environment:
+      CLUSTER_NAME: ecommerce-lake
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+    volumes:
+      - hadoop-namenode:/hadoop/dfs/name
+ 
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: ecommerce-datanode
+    depends_on:
+      - namenode
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+    volumes:
+      - hadoop-datanode:/hadoop/dfs/data
+ 
+  spark-master:
+    image: spark:3.5.8
+    container_name: ecommerce-spark-master
+    ports:
+      - "8081:8080"
+      - "7077:7077"
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master
+    volumes:
+      - ./:/app
+ 
+  spark-worker:
+    image: spark:3.5.8
+    container_name: ecommerce-spark-worker
+    depends_on:
+      - spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    volumes:
+      - ./:/app
+ 
+  producer:
+    image: python:3.11-slim
+    container_name: ecommerce-producer
+    working_dir: /app
+    depends_on:
+      - kafka
+    env_file:
+      - .env
+    environment:
+      PYTHONPATH: /app
+      PYTHONUNBUFFERED: 1
+    volumes:
+      - ./:/app
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements-producer.txt &&
+             python src/generator/ecommerce_event_generator.py"
+ 
+  spark-streaming:
+    image: spark:3.5.8
+    container_name: ecommerce-spark-streaming
+    working_dir: /app
+    depends_on:
+      - kafka
+      - postgres
+      - namenode
+      - spark-master
+    env_file:
+      - .env
+    environment:
+      HOME: /tmp
+      PYTHONPATH: /app
+      PYSPARK_PYTHON: python3
+    volumes:
+      - ./:/app
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --conf spark.jars.ivy=/tmp/.ivy2
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.8,org.postgresql:postgresql:42.7.3
+      src/streaming/spark_streaming_job.py
+ 
+  airflow-init:
+    profiles:
+      - airflow
+    image: apache/airflow:2.9.1
+    container_name: ecommerce-airflow-init
+    depends_on:
+      - postgres
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://ecommerce:ecommerce@postgres/ecommerce_analytics
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      _AIRFLOW_WWW_USER_FIRSTNAME: Admin
+      _AIRFLOW_WWW_USER_LASTNAME: User
+      _AIRFLOW_WWW_USER_EMAIL: admin@ecommerce.com
+      _AIRFLOW_WWW_USER_ROLE: Admin
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./:/app
+      - airflow-logs:/opt/airflow/logs
+    entrypoint: /bin/bash
+    command: >
+      -c "pip install apache-airflow-providers-apache-spark --quiet &&
+          airflow db migrate &&
+          airflow users create --username admin --password admin
+            --firstname Admin --lastname User
+            --role Admin --email admin@ecommerce.com || true"
+ 
+  airflow:
+    profiles:
+      - airflow
+    image: apache/airflow:2.9.1
+    container_name: ecommerce-airflow
+    depends_on:
+      - airflow-init
+      - postgres
+      - spark-master
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://ecommerce:ecommerce@postgres/ecommerce_analytics
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "ecommerce_pipeline_secret_2024"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_WORKER_TIMEOUT: "300"
+      AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./:/app
+      - airflow-logs:/opt/airflow/logs
+    ports:
+      - "8085:8080"
+    entrypoint: /bin/bash
+    command: >
+      -c "pip install apache-airflow-providers-apache-spark --quiet &&
+          airflow webserver & airflow scheduler"
+    restart: on-failure
+ 
+  dashboard:
+    image: python:3.11-slim
+    container_name: ecommerce-dashboard
+    working_dir: /app
+    depends_on:
+      - postgres
+    env_file:
+      - .env
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./:/app
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements-dashboard.txt &&
+             streamlit run dashboard/app.py
+             --server.address=0.0.0.0
+             --server.port=8501
+             --browser.gatherUsageStats=false"
+ 
+volumes:
+  postgres-data:
+  hadoop-namenode:
+  hadoop-datanode:
+  airflow-logs:
+ 

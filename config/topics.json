@@ -1,0 +1,9 @@
+{
+  "topics": [
+    "user_clicks",
+    "cart_events",
+    "orders",
+    "payments",
+    "inventory_events"
+  ]
+}
